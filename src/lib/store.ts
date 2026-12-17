@@ -1,13 +1,17 @@
 import { useSyncExternalStore } from "react";
+import { doc, onSnapshot, setDoc } from "firebase/firestore";
+import { db } from "./firebase";
 import { createSeedState } from "./seed";
-import { loadPersistedState, persistState } from "./storage";
 import type { AppState, DayRecord, FieldType, MonitorColumn, Settings, Teacher, Campus } from "./types";
 import { DATA_VERSION } from "./types";
 import { uid, todayISO } from "./utils";
 
 /* ------------------------------------------------------------------ */
-/*  In-memory reactive store backed by IndexedDB / localStorage        */
+/*  Real-time reactive store backed by Firebase Firestore              */
 /* ------------------------------------------------------------------ */
+
+const FIRESTORE_COLLECTION = "monitoringApp";
+const FIRESTORE_DOC_ID = "brilliantSchoolState";
 
 let state: AppState = createSeedState();
 let ready = false;
@@ -15,6 +19,8 @@ const listeners = new Set<() => void>();
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let lastSavedAt: string | null = null;
 let saving = false;
+let unsubscribeSnapshot: (() => void) | null = null;
+let lastLocalUpdatedAt: string | null = null;
 
 export type SaveStatus = "idle" | "saving" | "saved";
 let saveStatus: SaveStatus = "idle";
@@ -29,9 +35,43 @@ function setSaveStatus(s: SaveStatus) {
   statusListeners.forEach((l) => l());
 }
 
+function getStateDocRef() {
+  return doc(db, FIRESTORE_COLLECTION, FIRESTORE_DOC_ID);
+}
+
+/** Firestore documents cannot contain `undefined` field values */
+function cleanForFirestore<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => cleanForFirestore(item)) as unknown as T;
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = cleanForFirestore(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
+async function writeStateToCloud(snapshotState: AppState): Promise<void> {
+  const payload = cleanForFirestore({
+    ...snapshotState,
+    version: DATA_VERSION,
+    updatedAt: snapshotState.updatedAt || new Date().toISOString(),
+  });
+  await setDoc(getStateDocRef(), payload, { merge: false });
+  lastLocalUpdatedAt = payload.updatedAt;
+  lastSavedAt = new Date().toISOString();
+  setSaveStatus("saved");
+}
+
 function scheduleSave() {
   if (saveTimer) clearTimeout(saveTimer);
   setSaveStatus("saving");
+  const snapshotAtSchedule = state;
   saveTimer = setTimeout(async () => {
     saveTimer = null;
     if (saving) {
@@ -40,9 +80,10 @@ function scheduleSave() {
     }
     saving = true;
     try {
-      await persistState(state);
-      lastSavedAt = new Date().toISOString();
-      setSaveStatus("saved");
+      await writeStateToCloud(snapshotAtSchedule);
+    } catch (err) {
+      console.error("Firestore save failed:", err);
+      setSaveStatus("idle");
     } finally {
       saving = false;
     }
@@ -50,7 +91,9 @@ function scheduleSave() {
 }
 
 function commit(next: AppState) {
-  state = { ...next, updatedAt: new Date().toISOString() };
+  const nowIso = new Date().toISOString();
+  lastLocalUpdatedAt = nowIso;
+  state = { ...next, updatedAt: nowIso };
   emit();
   if (ready) scheduleSave();
 }
@@ -88,16 +131,23 @@ export function useReady(): boolean {
 }
 
 /* ------------------------------------------------------------------ */
-/*  Initialisation                                                     */
+/*  Initialisation & Real-Time Listener                                */
 /* ------------------------------------------------------------------ */
 
-function sanitize(raw: Partial<AppState>): AppState {
+function sanitize(raw: Partial<AppState>, preserveSelectedDate?: string): AppState {
   const seed = createSeedState();
+  const validDate =
+    typeof raw.selectedDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(raw.selectedDate)
+      ? raw.selectedDate
+      : preserveSelectedDate && /^\d{4}-\d{2}-\d{2}$/.test(preserveSelectedDate)
+        ? preserveSelectedDate
+        : todayISO();
+
   return {
     ...seed,
     ...raw,
     version: DATA_VERSION,
-    selectedDate: todayISO(),
+    selectedDate: validDate,
     campuses: Array.isArray(raw.campuses) ? raw.campuses : seed.campuses,
     teachers: Array.isArray(raw.teachers) ? raw.teachers : seed.teachers,
     columns: Array.isArray(raw.columns) ? raw.columns : seed.columns,
@@ -110,30 +160,76 @@ let initPromise: Promise<void> | null = null;
 
 export function initStore(): Promise<void> {
   if (!initPromise) {
-    initPromise = (async () => {
-      try {
-        const saved = await loadPersistedState();
-        state = saved ? sanitize(saved) : createSeedState();
-      } catch {
-        state = createSeedState();
+    initPromise = new Promise<void>((resolve) => {
+      if (unsubscribeSnapshot) {
+        unsubscribeSnapshot();
+        unsubscribeSnapshot = null;
       }
-      ready = true;
-      emit();
-      // Persist immediately (first launch seeds the database)
-      scheduleSave();
-    })();
+
+      let settled = false;
+      const finishInitial = () => {
+        if (!settled) {
+          settled = true;
+          ready = true;
+          emit();
+          resolve();
+        }
+      };
+
+      unsubscribeSnapshot = onSnapshot(
+        getStateDocRef(),
+        (snap) => {
+          if (snap.exists()) {
+            const remoteData = snap.data() as Partial<AppState>;
+            // Ignore echo from our own pending/just-written local commit if a newer local change exists
+            if (
+              remoteData.updatedAt &&
+              lastLocalUpdatedAt &&
+              remoteData.updatedAt < lastLocalUpdatedAt &&
+              saveTimer !== null
+            ) {
+              finishInitial();
+              return;
+            }
+            const currentDate = ready ? state.selectedDate : undefined;
+            state = sanitize(remoteData, currentDate);
+            lastSavedAt = remoteData.updatedAt ?? new Date().toISOString();
+            setSaveStatus("saved");
+            emit();
+            finishInitial();
+          } else {
+            // First time setup: seed Firestore with initial register
+            const seed = createSeedState();
+            state = seed;
+            emit();
+            void writeStateToCloud(seed)
+              .catch((err) => console.error("Initial Firestore seed failed:", err))
+              .finally(finishInitial);
+          }
+        },
+        (err) => {
+          console.error("Firestore listener error:", err);
+          if (!settled) {
+            state = createSeedState();
+          }
+          finishInitial();
+        },
+      );
+    });
   }
   return initPromise;
 }
 
 /** Writes any pending change right away (used when the page is hidden/closed) */
 export function flushSave() {
-  if (!saveTimer) return;
-  clearTimeout(saveTimer);
-  saveTimer = null;
-  void persistState(state).then(() => {
-    lastSavedAt = new Date().toISOString();
-    setSaveStatus("saved");
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  setSaveStatus("saving");
+  void writeStateToCloud(state).catch((err) => {
+    console.error("Firestore flushSave failed:", err);
+    setSaveStatus("idle");
   });
 }
 
