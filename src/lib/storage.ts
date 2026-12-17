@@ -1,124 +1,92 @@
+import { doc, getDoc, onSnapshot, setDoc } from "firebase/firestore";
+import { db } from "./firebase";
 import type { AppState } from "./types";
+import { DATA_VERSION } from "./types";
 
 /**
- * Persistence layer.
- * Primary store: IndexedDB (large capacity, handles logo images).
- * Fallback / mirror: localStorage (used when IndexedDB is unavailable or fails).
+ * Persistence layer backed by Firebase Firestore.
+ * Stores the full application state (including date-wise `entries`) in Firestore
+ * and supports real-time synchronization across devices via `onSnapshot`.
  */
 
-const DB_NAME = "school_monitor_db";
-const DB_VERSION = 1;
-const STORE = "kv";
-const STATE_KEY = "appState";
-const LS_KEY = "school_monitor_state_v1";
+const FIRESTORE_COLLECTION = "monitoringApp";
+const FIRESTORE_DOC_ID = "brilliantSchoolState";
 
-let dbPromise: Promise<IDBDatabase | null> | null = null;
-
-function openDB(): Promise<IDBDatabase | null> {
-  if (dbPromise) return dbPromise;
-  dbPromise = new Promise((resolve) => {
-    try {
-      if (typeof indexedDB === "undefined") {
-        resolve(null);
-        return;
-      }
-      const req = indexedDB.open(DB_NAME, DB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-      req.onblocked = () => resolve(null);
-    } catch {
-      resolve(null);
-    }
-  });
-  return dbPromise;
-}
-
-async function idbGet(): Promise<AppState | null> {
-  const db = await openDB();
-  if (!db) return null;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(STORE, "readonly");
-      const req = tx.objectStore(STORE).get(STATE_KEY);
-      req.onsuccess = () => resolve((req.result as AppState) ?? null);
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
-    }
-  });
-}
-
-async function idbPut(value: AppState): Promise<boolean> {
-  const db = await openDB();
-  if (!db) return false;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(STORE, "readwrite");
-      tx.objectStore(STORE).put(value, STATE_KEY);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
-      tx.onabort = () => resolve(false);
-    } catch {
-      resolve(false);
-    }
-  });
-}
-
-function lsGet(): AppState | null {
-  try {
-    const raw = localStorage.getItem(LS_KEY);
-    return raw ? (JSON.parse(raw) as AppState) : null;
-  } catch {
-    return null;
-  }
-}
-
-function lsPut(value: AppState): boolean {
-  try {
-    localStorage.setItem(LS_KEY, JSON.stringify(value));
-    return true;
-  } catch {
-    return false; // quota exceeded – IndexedDB remains the source of truth
-  }
-}
-
-export type StorageMode = "indexeddb" | "localstorage" | "memory";
+export type StorageMode = "firestore" | "memory";
 
 let mode: StorageMode = "memory";
+
 export function getStorageMode(): StorageMode {
   return mode;
 }
 
-/** Loads the saved state. Prefers IndexedDB, falls back to localStorage. */
-export async function loadPersistedState(): Promise<AppState | null> {
-  // Ask the browser not to evict our data under storage pressure
-  try {
-    if (navigator.storage?.persist) void navigator.storage.persist();
-  } catch {
-    /* ignore */
-  }
-  const fromIDB = await idbGet();
-  if (fromIDB) {
-    mode = "indexeddb";
-    return fromIDB;
-  }
-  const fromLS = lsGet();
-  if (fromLS) {
-    mode = "localstorage";
-    return fromLS;
-  }
-  return null;
+function getStateDocRef() {
+  return doc(db, FIRESTORE_COLLECTION, FIRESTORE_DOC_ID);
 }
 
-/** Saves state to both IndexedDB and localStorage mirror. */
+/** Firestore rejects `undefined` values inside nested objects or arrays. */
+function sanitizeForFirestore<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeForFirestore(item)) as unknown as T;
+  }
+  if (value && typeof value === "object") {
+    const cleaned: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        cleaned[k] = sanitizeForFirestore(v);
+      }
+    }
+    return cleaned as T;
+  }
+  return value;
+}
+
+/** Loads the saved state once from Firestore. */
+export async function loadPersistedState(): Promise<AppState | null> {
+  try {
+    const snap = await getDoc(getStateDocRef());
+    if (!snap.exists()) {
+      return null;
+    }
+    mode = "firestore";
+    return snap.data() as AppState;
+  } catch (err) {
+    console.error("Failed to load state from Firestore:", err);
+    return null;
+  }
+}
+
+/** Saves the complete state (with all date-wise entries) to Firestore. */
 export async function persistState(state: AppState): Promise<void> {
-  const idbOk = await idbPut(state);
-  const lsOk = lsPut(state);
-  if (idbOk) mode = "indexeddb";
-  else if (lsOk) mode = "localstorage";
-  else mode = "memory";
+  try {
+    const payload = sanitizeForFirestore({
+      ...state,
+      version: DATA_VERSION,
+      updatedAt: state.updatedAt || new Date().toISOString(),
+    });
+    await setDoc(getStateDocRef(), payload, { merge: false });
+    mode = "firestore";
+  } catch (err) {
+    console.error("Failed to persist state to Firestore:", err);
+  }
+}
+
+/** Subscribes to live Firestore document updates across devices. */
+export function subscribeRemoteState(
+  onData: (remoteState: AppState) => void,
+  onError?: (err: unknown) => void,
+): () => void {
+  return onSnapshot(
+    getStateDocRef(),
+    (snap) => {
+      if (snap.exists()) {
+        mode = "firestore";
+        onData(snap.data() as AppState);
+      }
+    },
+    (err) => {
+      console.error("Firestore real-time subscription error:", err);
+      onError?.(err);
+    },
+  );
 }
